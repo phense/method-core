@@ -210,7 +210,12 @@
       "shared/policies/reader-oriented-output.md",
       "shared/writing/**",
       "templates/documentation/**",
-      "skills/documentation-pdf/SKILL.md"
+      "skills/documentation-pdf/SKILL.md",
+      "skills/consolidating-agents/**",
+      "shared/policies/single-agent-loop.md",
+      "templates/consolidation/**",
+      "scripts/agent_inventory.py",
+      "scripts/agent-inventory"
     ],
     "scope": "These paths are original implementation. All adapted destinations are enumerated separately in sources; no upstream runtime is bundled."
   }
