@@ -1,7 +1,7 @@
 ---
 type: reference
 audience: Method maintainers familiar with Git and Python
-version: 0.1.0
+version: 0.2.0
 ---
 # Method Core
 
@@ -14,6 +14,7 @@ Method Core is the shared source for [Engineering Method](https://github.com/phe
 | Claude, Codex, OpenCode and Antigravity adapters | Its lifecycle selection, handoff graph and domain-specific roles |
 | Backlog and continuity runtime | Its specifications, documents, task state and acceptance decisions |
 | Verification, review, worktree and delegation support | Engineering lifecycles or writing/didactic skills |
+| Single agent loop policy, agent-system consolidation skill and inventory scanner | Which of its own systems it consolidates and their evaluation data |
 | Generic playbook authoring, review, policy and templates | Why a particular operation needs a playbook and its rehearsal requirements |
 | Export integrity, packaging and OpenCode/Antigravity installation tools | Plugin identity, marketplace, releases and method-specific tests |
 
@@ -52,7 +53,17 @@ To return a consumer to a previous Core revision, supply its full commit SHA wit
 
 ## Coexistence
 
-Both plugins expose the same eight shared support skills under their own namespaces. Choose the invoking method's namespace, for example `writing-method:playbook-authoring`; run one copy. Shared files are identical for a common Core revision. OpenCode uses distinct loader names and preserves user configuration.
+Both plugins expose the same nine shared support skills under their own namespaces. Choose the invoking method's namespace, for example `writing-method:playbook-authoring`; run one copy. Shared files are identical for a common Core revision. OpenCode uses distinct loader names and preserves user configuration.
+
+## Consolidating agent systems
+
+The [single agent loop policy](shared/policies/single-agent-loop.md) makes one main agent with skills, tools and searchable knowledge the default, and names the three conditions under which a separate agent context is still justified. Delegation and proportionality link to it. The `consolidating-agents` skill applies the policy to an existing system, for example a folder of twenty agent subfolders spread over a few knowledge domains: it inventories the system, maps the domains, builds a task-completion evaluation, folds one agent at a time and keeps a subagent only where the folded version measurably does worse.
+
+The bundled scanner is read-only, never follows symbolic links and never opens files whose names suggest credentials:
+
+```sh
+python3 scripts/agent-inventory /path/to/system --domains rules.json --markdown /tmp/inventory.md --json /tmp/inventory.json
+```
 
 ## Development and verification
 
