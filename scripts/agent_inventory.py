@@ -1,60 +1,88 @@
 """Read-only inventory of a multi-agent system before consolidation.
 
-The scanner walks one root directory and finds agent units: directories that
-carry their own instructions, skills or subagent definitions. For each unit it
-records instructions, skills, subagent definitions, tool configuration and
-content files. Across units it reports what a consolidation has to decide:
-duplicate files, skill name collisions, overlapping skill descriptions,
-instruction lines repeated in several prompts, domain coverage, and, from an
-optional trace file, which agents run one after another.
+The scanner walks one root directory in a single pass and finds agent units:
+directories that carry their own instructions, skills or subagent definitions.
+For each unit it records instructions, skills, subagent definitions, host
+commands and rules, tool servers and content files. Across units it reports
+what a consolidation has to decide: identical and near-identical files, files
+with the same name but different content, skill name collisions and drift,
+overlapping skill descriptions, instruction lines repeated in several prompts,
+references to missing paths, which units mention which content file, domain
+coverage and, from an optional trace file, how often agents run and which run
+directly after one another.
 
-It never writes inside the scanned root, never follows a symbolic link and
-never opens files whose names suggest credentials.
+Guarantees: it never writes inside the scanned root, never follows a symbolic
+link, never opens a file whose path suggests credentials, and records every
+path it could not read instead of stopping. Tool configuration files are read
+only to list server names; their values never appear in a report.
 """
 
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
+import os
 import re
 import sys
+import tomllib
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-INSTRUCTION_NAMES = {
-    "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", "SYSTEM.md",
-    "system-prompt.md", "system_prompt.md", "prompt.md", "instructions.md",
+# Exact, case-sensitive names: a case-insensitive volume must not turn
+# claude.md into CLAUDE.md.
+STRONG_INSTRUCTIONS = {
+    "AGENTS.md", "AGENT.md", "CLAUDE.md", "GEMINI.md", ".cursorrules",
+    "SYSTEM.md", "system-prompt.md", "system_prompt.md",
 }
+WEAK_INSTRUCTIONS = {"prompt.md", "instructions.md"}
 SKILL_ROOTS = ("skills", ".claude/skills", ".agents/skills", ".codex/skills", ".gemini/skills")
 SUBAGENT_ROOTS = (".claude/agents", ".codex/agents", ".gemini/agents", "agents")
-TOOL_CONFIGS = (".mcp.json", "mcp.json", ".codex/config.toml", ".gemini/settings.json", "opencode.json")
-CONTENT_SUFFIXES = {
-    ".md", ".markdown", ".txt", ".rst", ".pdf", ".docx", ".doc", ".odt", ".rtf",
-    ".pptx", ".xlsx", ".xls", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
-    ".html", ".htm",
+COMMAND_ROOTS = (".claude/commands", ".codex/prompts", ".gemini/commands")
+RULE_ROOTS = (".cursor/rules",)
+TOOL_CONFIGS = {
+    ".mcp.json": "mcpServers", "mcp.json": "mcpServers", ".vscode/mcp.json": "servers",
+    ".gemini/settings.json": "mcpServers", "opencode.json": "mcp", ".codex/config.toml": "mcp_servers",
 }
+CONTENT_SUFFIXES = {
+    ".md", ".markdown", ".mdx", ".txt", ".rst", ".pdf", ".docx", ".doc", ".odt", ".rtf",
+    ".pptx", ".xlsx", ".xls", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
+    ".html", ".htm", ".xml",
+}
+TEXT_SUFFIXES = {".md", ".markdown", ".mdx", ".mdc", ".txt", ".rst", ".csv", ".tsv", ".json", ".jsonl",
+                 ".yaml", ".yml", ".html", ".htm", ".xml", ".toml"}
 KNOWLEDGE_DIRS = {
     "knowledge", "knowledge-base", "knowledge_base", "kb", "wissen", "docs",
-    "references", "reference", "sources", "context", "data",
+    "references", "reference", "sources", "context", "data", "examples",
 }
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "dist", "build"}
-SENSITIVE = re.compile(
-    r"(^\.env($|\.)|\.secrets?$|^secrets?(\.|$)|credential|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|token|password|\.netrc$)",
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
+             "dist", "build"}
+SENSITIVE_DIR = re.compile(r"^(\.ssh|\.gnupg|\.aws|\.kube|secrets?|credentials?)$", re.I)
+SENSITIVE_FILE = re.compile(
+    r"(^\.env(\.(?!example$|sample$|template$)[^.]+)*$"
+    r"|secret|credential|api[-_]?keys?\b|service[-_]?account|kubeconfig|^auth\.json$|^\.netrc$|^\.pgpass$"
+    r"|\.(pem|key|p12|pfx|keystore|jks|kdbx)$|^id_(rsa|dsa|ecdsa|ed25519)$"
+    r"|(access|refresh|oauth|auth|bearer|session)[-_]?tokens?\b|^tokens?\.(json|txt|ya?ml)$"
+    r"|^passwords?\.(txt|json|ya?ml|csv)$)",
     re.I,
 )
-FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+FRONTMATTER = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.S)
 WORD = re.compile(r"[a-zäöüß0-9]+", re.I)
+FILE_TOKEN = re.compile(r"[\w.-]+\.[A-Za-z]{2,5}")
+PATH_REFERENCE = re.compile(r"`([^`\s]+/)`|\]\((?![a-z][\w+.-]*:)(?!#)([^)\s]+)\)", re.I)
 STOPWORDS = frozenset(
-    "a an and are as at be by for from in into is it of on or the to use used uses using when with not "
-    "this that these those which who what der die das und oder für mit von zu im in ist ein eine einen "
-    "wenn nicht bei auf aus als".split()
+    "a an and are as at be by can for from in into is it of on or should must will the to use used uses "
+    "using when with not this that these those which who what der die das und oder für mit von zu im in "
+    "ist ein eine einen wenn nicht bei auf aus als soll muss wird".split()
 )
-MIN_SHARED_LINE = 40
+MIN_SHARED_CHARS = 12
+MIN_SHARED_WORDS = 2
+MAX_OVERLAPS_PER_SKILL = 5
+MAX_TEXT_BYTES = 2_000_000
 
 
 @dataclass
@@ -62,42 +90,103 @@ class Unit:
     path: str
     parent: str | None = None
     markers: list[str] = field(default_factory=list)
+    domain: str = "unassigned"
     instructions: list[dict] = field(default_factory=list)
     skills: list[dict] = field(default_factory=list)
     subagents: list[dict] = field(default_factory=list)
+    host_artifacts: list[dict] = field(default_factory=list)
     tools: list[dict] = field(default_factory=list)
     content: list[dict] = field(default_factory=list)
     skipped_sensitive: list[str] = field(default_factory=list)
-    domain: str = "unassigned"
+    warnings: list[str] = field(default_factory=list)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 16), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _text(path: Path) -> str:
+def _listing(directory: Path) -> set[str]:
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        return set(os.listdir(directory))
     except OSError:
-        return ""
+        return set()
+
+
+def _safe(directory: Path, relative: str, *, want_dir: bool) -> Path | None:
+    """Return directory/relative only if every component exists with that exact name and none is a link."""
+    current = directory
+    parts = relative.split("/")
+    for index, part in enumerate(parts):
+        if part not in _listing(current):
+            return None
+        current = current / part
+        if current.is_symlink():
+            return None
+        last = index == len(parts) - 1
+        if not last and not current.is_dir():
+            return None
+    if want_dir and not current.is_dir():
+        return None
+    if not want_dir and not current.is_file():
+        return None
+    return current
+
+
+def _children(folder: Path) -> list[Path]:
+    try:
+        return sorted(folder.iterdir())
+    except OSError:
+        return []
+
+
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """Segment-aware glob: ** spans directories, * and ? stay within one segment."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out))
 
 
 def _frontmatter(text: str) -> dict[str, str]:
-    match = FRONTMATTER.match(text.replace("\r\n", "\n"))
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
+    match = FRONTMATTER.match(text)
     if not match:
         return {}
     fields: dict[str, str] = {}
-    for line in match.group(1).splitlines():
-        if line[:1] in (" ", "\t", "#") or ":" not in line:
+    lines = match.group(1).split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line or line[:1] in (" ", "\t", "#", "-") or ":" not in line:
             continue
         key, _, value = line.partition(":")
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        if value in (">", "|", ">-", "|-", ">+", "|+", ""):
+            block = []
+            while i < len(lines) and (lines[i][:1] in (" ", "\t", "-") or not lines[i].strip()):
+                block.append(lines[i].strip())
+                i += 1
+            filled = [b for b in block if b]
+            items = [b[1:].strip().strip("\"'") for b in filled if b.startswith("-")]
+            if items and len(items) == len(filled):
+                value = ", ".join(items)
+            else:
+                value = ("\n" if value.startswith("|") else " ").join(filled)
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+        elif value.startswith("[") and value.endswith("]"):
+            value = ", ".join(v.strip().strip("\"'") for v in value[1:-1].split(",") if v.strip())
         fields[key.strip()] = value
     return fields
 
@@ -105,215 +194,6 @@ def _frontmatter(text: str) -> dict[str, str]:
 def _tokens(text: str) -> int:
     """Rough token estimate: four characters per token."""
     return (len(text) + 3) // 4
-
-
-def _is_sensitive(name: str) -> bool:
-    return bool(SENSITIVE.search(name))
-
-
-def _rel(root: Path, path: Path) -> str:
-    return PurePosixPath(path.relative_to(root)).as_posix() or "."
-
-
-def _has_skill_dir(directory: Path) -> bool:
-    for name in SKILL_ROOTS:
-        base = directory / name
-        if base.is_dir() and not base.is_symlink() and any(base.glob("*/SKILL.md")):
-            return True
-    return False
-
-
-def _has_subagents(directory: Path) -> bool:
-    for name in SUBAGENT_ROOTS:
-        base = directory / name
-        if base.is_dir() and not base.is_symlink():
-            for path in base.glob("*.md"):
-                if _frontmatter(_text(path)).get("name") or name != "agents":
-                    return True
-    return False
-
-
-def _instruction_files(directory: Path) -> list[Path]:
-    """Exact-name matches; a case-insensitive file system must not turn claude.md into CLAUDE.md."""
-    try:
-        entries = list(directory.iterdir())
-    except OSError:
-        return []
-    return sorted(p for p in entries if p.name in INSTRUCTION_NAMES and p.is_file() and not p.is_symlink())
-
-
-def unit_markers(directory: Path) -> list[str]:
-    markers = [p.name for p in _instruction_files(directory)]
-    if _has_skill_dir(directory):
-        markers.append("skills")
-    if _has_subagents(directory):
-        markers.append("subagents")
-    return markers
-
-
-def _walk_dirs(root: Path, max_depth: int):
-    stack = [(root, 0)]
-    while stack:
-        directory, depth = stack.pop()
-        yield directory, depth
-        if depth >= max_depth:
-            continue
-        try:
-            children = sorted(directory.iterdir(), reverse=True)
-        except OSError:
-            continue
-        for child in children:
-            if child.is_dir() and not child.is_symlink() and child.name not in SKIP_DIRS:
-                if not child.name.startswith(".") or child.name in {".claude", ".agents", ".codex", ".gemini"}:
-                    stack.append((child, depth + 1))
-
-
-def find_units(root: Path, max_depth: int) -> list[Path]:
-    units = []
-    for directory, _depth in _walk_dirs(root, max_depth):
-        parts = directory.relative_to(root).parts
-        # Skill and subagent folders belong to the unit above them.
-        if any(part in {"skills", ".claude", ".agents", ".codex", ".gemini"} for part in parts):
-            continue
-        if parts and parts[-1] == "agents" and _has_subagents(directory.parent):
-            continue
-        if unit_markers(directory):
-            units.append(directory)
-    return sorted(units)
-
-
-def _owner(path: Path, units: list[Path]) -> Path | None:
-    best = None
-    for unit in units:
-        if path == unit or unit in path.parents:
-            if best is None or len(unit.parts) > len(best.parts):
-                best = unit
-    return best
-
-
-def _domain_for(relpath: str, rules: dict[str, list[str]]) -> str | None:
-    for domain, patterns in rules.items():
-        for pattern in patterns:
-            if fnmatch.fnmatch(relpath, pattern) or fnmatch.fnmatch(relpath + "/", pattern):
-                return domain
-    return None
-
-
-def scan(root: Path, *, max_depth: int = 4, domain_rules: dict[str, list[str]] | None = None) -> dict:
-    root = root.resolve()
-    if not root.is_dir():
-        raise ValueError(f"not a directory: {root}")
-    rules = domain_rules or {}
-    unit_paths = find_units(root, max_depth)
-    units: dict[Path, Unit] = {}
-    for path in unit_paths:
-        parent = _owner(path.parent, unit_paths) if path != root else None
-        units[path] = Unit(
-            path=_rel(root, path),
-            parent=_rel(root, parent) if parent else None,
-            markers=unit_markers(path),
-        )
-    claimed: set[Path] = set()
-
-    for path, unit in units.items():
-        for file in _instruction_files(path):
-            text = _text(file)
-            unit.instructions.append({
-                "path": _rel(root, file), "lines": len(text.splitlines()),
-                "tokens": _tokens(text), "sha256": _sha256(file),
-            })
-            claimed.add(file)
-        for base_name in SKILL_ROOTS:
-            base = path / base_name
-            if not base.is_dir() or base.is_symlink():
-                continue
-            for skill_file in sorted(base.glob("*/SKILL.md")):
-                if skill_file.is_symlink():
-                    continue
-                text = _text(skill_file)
-                meta = _frontmatter(text)
-                references = sorted(
-                    p for p in skill_file.parent.rglob("*") if p.is_file() and not p.is_symlink() and p != skill_file
-                )
-                unit.skills.append({
-                    "name": meta.get("name") or skill_file.parent.name,
-                    "description": meta.get("description", ""),
-                    "path": _rel(root, skill_file),
-                    "lines": len(text.splitlines()), "tokens": _tokens(text),
-                    "sha256": _sha256(skill_file),
-                    "files": len(references),
-                })
-                claimed.add(skill_file)
-                claimed.update(references)
-        for base_name in SUBAGENT_ROOTS:
-            base = path / base_name
-            if not base.is_dir() or base.is_symlink():
-                continue
-            for agent_file in sorted(base.glob("*.md")):
-                meta = _frontmatter(_text(agent_file))
-                if base_name == "agents" and not meta.get("name"):
-                    continue
-                text = _text(agent_file)
-                unit.subagents.append({
-                    "name": meta.get("name") or agent_file.stem,
-                    "description": meta.get("description", ""),
-                    "tools": meta.get("tools", ""),
-                    "path": _rel(root, agent_file), "tokens": _tokens(text),
-                    "sha256": _sha256(agent_file),
-                })
-                claimed.add(agent_file)
-        for config_name in TOOL_CONFIGS:
-            config = path / config_name
-            if not config.is_file() or config.is_symlink():
-                continue
-            entry = {"path": _rel(root, config), "servers": []}
-            if config.suffix == ".json":
-                try:
-                    data = json.loads(_text(config) or "{}")
-                    servers = data.get("mcpServers") or data.get("mcp") or {}
-                    if isinstance(servers, dict):
-                        entry["servers"] = sorted(servers)
-                except (json.JSONDecodeError, AttributeError):
-                    entry["error"] = "unreadable JSON"
-            else:
-                entry["servers"] = sorted(set(re.findall(r"^\[mcp_servers\.([^\]]+)\]", _text(config), re.M)))
-            unit.tools.append(entry)
-            claimed.add(config)
-
-    for directory, _depth in _walk_dirs(root, 64):
-        try:
-            files = sorted(p for p in directory.iterdir() if p.is_file())
-        except OSError:
-            continue
-        for file in files:
-            if file.is_symlink() or file in claimed:
-                continue
-            owner = _owner(file, unit_paths)
-            if owner is None:
-                continue
-            if any(part.startswith(".") for part in file.relative_to(owner).parts[:-1]):
-                continue  # host configuration folders are not knowledge
-            unit = units[owner]
-            relpath = _rel(root, file)
-            if _is_sensitive(file.name):
-                unit.skipped_sensitive.append(relpath)
-                continue
-            if file.suffix.lower() not in CONTENT_SUFFIXES:
-                continue
-            inside = file.relative_to(owner).parts[:-1]
-            unit.content.append({
-                "path": relpath, "bytes": file.stat().st_size, "sha256": _sha256(file),
-                "knowledge_dir": any(part.lower() in KNOWLEDGE_DIRS for part in inside),
-                "domain": _domain_for(relpath, rules),
-            })
-
-    for path, unit in units.items():
-        assigned = _domain_for(unit.path, rules)
-        if assigned is None:
-            votes = Counter(item["domain"] for item in unit.content if item["domain"])
-            assigned = votes.most_common(1)[0][0] if votes else "unassigned"
-        unit.domain = assigned
-    return _report(root, list(units.values()), rules)
 
 
 def _words(text: str) -> set[str]:
@@ -324,170 +204,642 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
-def _report(root: Path, units: list[Unit], rules: dict[str, list[str]]) -> dict:
-    by_hash: dict[str, list[str]] = defaultdict(list)
-    owner_of: dict[str, str] = {}
-    for unit in units:
+class Scanner:
+    def __init__(self, root: Path, max_depth: int | None, rules: dict[str, list[str]]):
+        self.root = root
+        self.max_depth = max_depth
+        self.rules = [(domain, _compile_glob(p)) for domain, patterns in rules.items() for p in patterns]
+        self.units: dict[str, Unit] = {}
+        self.claimed: set[Path] = set()
+        self.texts: dict[str, str] = {}
+        self.coverage: dict[str, list] = {
+            "unreadable": [], "skipped_symlinks": [], "possible_units": [], "units_below_max_depth": [],
+            "units_inside_knowledge_folders": [],
+        }
+
+    def rel(self, path: Path) -> str:
+        return PurePosixPath(path.relative_to(self.root)).as_posix() or "."
+
+    def unreadable(self, path: Path, error: OSError) -> None:
+        self.coverage["unreadable"].append({"path": self.rel(path), "error": error.strerror or str(error)})
+
+    def entries(self, directory: Path) -> list[os.DirEntry]:
+        try:
+            with os.scandir(directory) as iterator:
+                return sorted(iterator, key=lambda e: e.name)
+        except OSError as error:
+            self.unreadable(directory, error)
+            return []
+
+    def read(self, path: Path) -> bytes | None:
+        try:
+            return path.read_bytes()
+        except OSError as error:
+            self.unreadable(path, error)
+            return None
+
+    def record(self, path: Path) -> dict | None:
+        """Read a file once: size, raw and normalized SHA-256, and its text when it is text."""
+        data = self.read(path)
+        if data is None:
+            return None
+        info = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        info["normalized_sha256"] = info["sha256"]
+        if path.suffix.lower() in TEXT_SUFFIXES or path.name in STRONG_INSTRUCTIONS | WEAK_INSTRUCTIONS:
+            text = data.decode("utf-8", errors="replace")
+            normalized = "\n".join(line.rstrip() for line in text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")).strip()
+            info["normalized_sha256"] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+            if len(data) <= MAX_TEXT_BYTES:
+                self.texts[self.rel(path)] = text
+        return info
+
+    def sensitive(self, path: Path) -> bool:
+        *dirs, name = path.relative_to(self.root).parts
+        return any(SENSITIVE_DIR.match(d) for d in dirs) or bool(SENSITIVE_FILE.search(name))
+
+    def domain_for(self, relpath: str) -> str | None:
+        for domain, pattern in self.rules:
+            if pattern.fullmatch(relpath):
+                return domain
+        return None
+
+    # -- discovery ---------------------------------------------------------
+    def skill_dirs(self, directory: Path) -> list[tuple[str, Path]]:
+        found = []
+        for base in SKILL_ROOTS:
+            folder = _safe(directory, base, want_dir=True)
+            if folder is None:
+                continue
+            for child in _children(folder):
+                if child.is_symlink():
+                    if (child / "SKILL.md").exists():
+                        self.coverage["skipped_symlinks"].append(self.rel(child))
+                    continue
+                if child.is_dir() and _safe(child, "SKILL.md", want_dir=False):
+                    found.append((base, child))
+        return found
+
+    def subagent_files(self, directory: Path) -> list[Path]:
+        found = []
+        for base in SUBAGENT_ROOTS:
+            folder = _safe(directory, base, want_dir=True)
+            if folder is None:
+                continue
+            for path in _children(folder):
+                if path.suffix != ".md":
+                    continue
+                if path.is_symlink():
+                    self.coverage["skipped_symlinks"].append(self.rel(path))
+                    continue
+                if not path.is_file():
+                    continue
+                if base == "agents":
+                    data = self.read(path)
+                    if data is None or not _frontmatter(data.decode("utf-8", errors="replace")).get("name"):
+                        continue
+                found.append(path)
+        return found
+
+    def walk(self) -> None:
+        stack: list[tuple[Path, int, str | None, bool]] = [(self.root, 0, None, False)]
+        while stack:
+            directory, depth, owner, in_knowledge = stack.pop()
+            entries = self.entries(directory)
+            files = {e.name for e in entries if e.is_file(follow_symlinks=False)}
+            strong = sorted(STRONG_INSTRUCTIONS & files)
+            weak = sorted(WEAK_INSTRUCTIONS & files)
+            skills = self.skill_dirs(directory)
+            subagents = self.subagent_files(directory)
+            rules = [p for base in RULE_ROOTS if (f := _safe(directory, base, want_dir=True))
+                     for p in _children(f) if p.suffix == ".mdc" and not p.is_symlink() and p.is_file()]
+            markers = (strong + sorted({f"skills:{base}" for base, _ in skills})
+                       + sorted({f"subagents:{p.parent.relative_to(directory).as_posix()}" for p in subagents})
+                       + (["rules:.cursor/rules"] if rules else []))
+            relpath = self.rel(directory)
+            if markers:
+                if self.max_depth is not None and depth > self.max_depth:
+                    self.coverage["units_below_max_depth"].append({"path": relpath, "markers": markers})
+                else:
+                    unit = Unit(path=relpath, parent=owner, markers=markers + weak)
+                    self.units[relpath] = unit
+                    if in_knowledge:
+                        self.coverage["units_inside_knowledge_folders"].append(relpath)
+                    self.collect_unit(directory, unit, files, skills, subagents, rules)
+                    owner = relpath
+            elif weak:
+                self.coverage["possible_units"].append({"path": relpath, "markers": weak})
+            for entry in entries:
+                path = Path(entry.path)
+                if path in self.claimed:
+                    continue
+                if entry.is_symlink():
+                    self.coverage["skipped_symlinks"].append(self.rel(path))
+                elif entry.is_dir(follow_symlinks=False):
+                    # Host folders (.claude, .codex, ...) are read only through collect_unit.
+                    if entry.name in SKIP_DIRS or entry.name.startswith("."):
+                        continue
+                    stack.append((path, depth + 1, owner, in_knowledge or entry.name.lower() in KNOWLEDGE_DIRS))
+                elif entry.is_file(follow_symlinks=False) and owner is not None:
+                    self.collect_content(path, self.units[owner])
+
+    def collect_unit(self, directory: Path, unit: Unit, files: set[str],
+                     skills: list[tuple[str, Path]], subagents: list[Path], rules: list[Path]) -> None:
+        for name in sorted((STRONG_INSTRUCTIONS | WEAK_INSTRUCTIONS) & files):
+            path = directory / name
+            self.claimed.add(path)
+            info = self.record(path)
+            if info is None:
+                continue
+            text = self.texts.get(self.rel(path), "")
+            unit.instructions.append({"path": self.rel(path), "lines": len(text.splitlines()),
+                                      "tokens": _tokens(text), **info})
+        if {"AGENTS.md", "CLAUDE.md"} <= files:
+            agents_text = self.texts.get(self.rel(directory / "AGENTS.md"), "")
+            claude_text = self.texts.get(self.rel(directory / "CLAUDE.md"), "")
+            if "@AGENTS.md" not in claude_text and " ".join(agents_text.split()) != " ".join(claude_text.split()):
+                unit.warnings.append("AGENTS.md and CLAUDE.md differ and CLAUDE.md does not import AGENTS.md")
+        for _base, skill_dir in skills:
+            skill_file = skill_dir / "SKILL.md"
+            self.claimed.add(skill_dir)
+            info = self.record(skill_file)
+            if info is None:
+                continue
+            text = self.texts.get(self.rel(skill_file), "")
+            meta = _frontmatter(text)
+            name = meta.get("name") or skill_dir.name
+            files_count = self.collect_skill_files(skill_dir, unit, skill_file)
+            unit.skills.append({"name": name, "description": meta.get("description", ""),
+                                "folder": self.rel(skill_dir), "path": self.rel(skill_file),
+                                "lines": len(text.splitlines()), "tokens": _tokens(text),
+                                "files": files_count, **info})
+            if meta.get("name") and meta["name"] != skill_dir.name:
+                unit.warnings.append(f"skill folder {self.rel(skill_dir)} declares the name {meta['name']}")
+            if not meta.get("description"):
+                unit.warnings.append(f"skill {self.rel(skill_file)} has no readable description")
+        for path in subagents:
+            self.claimed.add(path)
+            if self.sensitive(path):
+                unit.skipped_sensitive.append(self.rel(path))
+                continue
+            info = self.record(path)
+            if info is None:
+                continue
+            meta = _frontmatter(self.texts.get(self.rel(path), ""))
+            unit.subagents.append({"name": meta.get("name") or path.stem, "description": meta.get("description", ""),
+                                   "tools": meta.get("tools", ""), "model": meta.get("model", ""),
+                                   "path": self.rel(path), "tokens": _tokens(self.texts.get(self.rel(path), "")), **info})
+        for base in COMMAND_ROOTS:
+            folder = _safe(directory, base, want_dir=True)
+            for path in _children(folder) if folder else []:
+                if path.suffix in (".md", ".toml") and not path.is_symlink() and path.is_file():
+                    info = self.record(path)
+                    if info is not None:
+                        unit.host_artifacts.append({"kind": "command", "path": self.rel(path),
+                                                    "tokens": _tokens(self.texts.get(self.rel(path), ""))})
+        for path in rules:
+            info = self.record(path)
+            if info is not None:
+                unit.host_artifacts.append({"kind": "rule", "path": self.rel(path),
+                                            "tokens": _tokens(self.texts.get(self.rel(path), ""))})
+        for relative, key in TOOL_CONFIGS.items():
+            path = _safe(directory, relative, want_dir=False)
+            if path is None:
+                continue
+            self.claimed.add(path)
+            data = self.read(path)
+            if data is None:
+                continue
+            entry = {"path": self.rel(path), "servers": [], "note": "may hold secret values; never copy it as is"}
+            try:
+                text = data.decode("utf-8", errors="replace")
+                parsed = tomllib.loads(text) if path.suffix == ".toml" else json.loads(text or "{}")
+                servers = parsed.get(key) if isinstance(parsed, dict) else None
+                if isinstance(servers, dict):
+                    entry["servers"] = sorted(str(name) for name in servers)
+            except (json.JSONDecodeError, tomllib.TOMLDecodeError):
+                entry["error"] = "unreadable configuration"
+            unit.tools.append(entry)
+
+    def collect_skill_files(self, skill_dir: Path, unit: Unit, skill_file: Path) -> int:
+        count = 0
+        stack = [skill_dir]
+        while stack:
+            current = stack.pop()
+            for entry in self.entries(current):
+                path = Path(entry.path)
+                if entry.is_symlink():
+                    self.coverage["skipped_symlinks"].append(self.rel(path))
+                elif entry.is_dir(follow_symlinks=False):
+                    if entry.name not in SKIP_DIRS:
+                        stack.append(path)
+                elif entry.is_file(follow_symlinks=False) and path != skill_file:
+                    count += 1
+                    self.collect_content(path, unit, kind="skill-file")
+        return count
+
+    def collect_content(self, path: Path, unit: Unit, kind: str = "content") -> None:
+        relpath = self.rel(path)
+        if self.sensitive(path):
+            unit.skipped_sensitive.append(relpath)
+            return
+        if path.suffix.lower() not in CONTENT_SUFFIXES:
+            return
+        info = self.record(path)
+        if info is None:
+            return
+        unit_root = self.root / unit.path
+        unit.content.append({
+            "path": relpath, "name": path.name, "kind": kind, **info,
+            "knowledge_dir": any(part.lower() in KNOWLEDGE_DIRS for part in path.relative_to(unit_root).parts[:-1]),
+            "domain": self.domain_for(relpath),
+        })
+
+
+def scan(root: Path, *, max_depth: int | None = None, domain_rules: dict[str, list[str]] | None = None) -> dict:
+    root = root.resolve()
+    if not root.is_dir():
+        raise ValueError(f"not a directory: {root}")
+    scanner = Scanner(root, max_depth, domain_rules or {})
+    scanner.walk()
+    for unit in scanner.units.values():
+        assigned = scanner.domain_for(unit.path)
+        if assigned is None:
+            votes = Counter(item["domain"] for item in unit.content if item["domain"])
+            assigned = votes.most_common(1)[0][0] if votes else "unassigned"
+        unit.domain = assigned
         for item in unit.content:
-            by_hash[item["sha256"]].append(item["path"])
-            owner_of[item["path"]] = unit.path
-    duplicates = []
-    for digest, paths in sorted(by_hash.items()):
-        owners = {owner_of[p] for p in paths}
-        if len(owners) > 1:
-            duplicates.append({"sha256": digest, "paths": sorted(paths), "units": sorted(owners)})
+            if item["domain"] is None:
+                item["domain"] = unit.domain
+    return _report(scanner)
+
+
+def _report(scanner: Scanner) -> dict:
+    units = sorted(scanner.units.values(), key=lambda u: u.path)
+    root = scanner.root
+    files = [(u.path, item) for u in units for item in u.content]
+    files += [(u.path, {**s, "kind": "subagent"}) for u in units for s in u.subagents]
+
+    def grouped(key: str) -> dict[str, list[tuple[str, dict]]]:
+        found: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+        for owner, item in files:
+            if item["bytes"] > 0:
+                found[item[key]].append((owner, item))
+        return found
+
+    duplicates = [
+        {"sha256": digest, "paths": sorted(i["path"] for _, i in members),
+         "units": sorted({o for o, _ in members}), "kinds": sorted({i["kind"] for _, i in members})}
+        for digest, members in sorted(grouped("sha256").items()) if len(members) > 1
+    ]
+    near = [
+        {"paths": sorted(i["path"] for _, i in members), "units": sorted({o for o, _ in members}),
+         "difference": "line endings, trailing spaces or byte order mark only"}
+        for _digest, members in sorted(grouped("normalized_sha256").items())
+        if len({i["sha256"] for _, i in members}) > 1
+    ]
+    by_name: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+    for owner, item in files:
+        if item["kind"] != "subagent":
+            by_name[item["name"].casefold()].append((owner, item))
+    same_name = []
+    for _name, members in sorted(by_name.items()):
+        versions = {i["normalized_sha256"] for _, i in members}
+        if len(versions) > 1 and len({o for o, _ in members}) > 1:
+            same_name.append({"name": members[0][1]["name"], "versions": len(versions),
+                              "paths": sorted(i["path"] for _, i in members)})
 
     skill_index: dict[str, list[dict]] = defaultdict(list)
     for unit in units:
         for skill in unit.skills:
-            skill_index[skill["name"]].append({"unit": unit.path, "sha256": skill["sha256"], "path": skill["path"]})
+            skill_index[skill["name"]].append({"unit": unit.path, **skill})
     collisions = []
     for name, entries in sorted(skill_index.items()):
-        if len({e["unit"] for e in entries}) > 1:
+        if len(entries) > 1:
             collisions.append({
-                "name": name, "identical": len({e["sha256"] for e in entries}) == 1,
+                "name": name, "identical": len({e["normalized_sha256"] for e in entries}) == 1,
+                "scope": "within one unit" if len({e["unit"] for e in entries}) == 1 else "across units",
                 "paths": sorted(e["path"] for e in entries),
             })
 
-    flat = [(u.path, s) for u in units for s in u.skills if s["description"]]
-    overlaps = []
-    for i, (unit_a, skill_a) in enumerate(flat):
-        for unit_b, skill_b in flat[i + 1:]:
-            if skill_a["name"] == skill_b["name"]:
+    flat = [s for u in units for s in u.skills if s["description"]]
+    word_sets = [_words(s["description"]) for s in flat]
+    per_skill: dict[str, list[dict]] = defaultdict(list)
+    for i, a in enumerate(flat):
+        for j in range(i + 1, len(flat)):
+            b = flat[j]
+            if a["name"] == b["name"]:
                 continue
-            score = _jaccard(_words(skill_a["description"]), _words(skill_b["description"]))
+            score = _jaccard(word_sets[i], word_sets[j])
             if score >= 0.5:
-                overlaps.append({"a": skill_a["path"], "b": skill_b["path"], "similarity": round(score, 2)})
-    overlaps.sort(key=lambda o: (-o["similarity"], o["a"], o["b"]))
+                pair = {"a": a["path"], "b": b["path"], "similarity": round(score, 2)}
+                per_skill[a["path"]].append(pair)
+                per_skill[b["path"]].append(pair)
+    kept: dict[tuple[str, str], dict] = {}
+    for pairs in per_skill.values():
+        for pair in sorted(pairs, key=lambda p: (-p["similarity"], p["a"], p["b"]))[:MAX_OVERLAPS_PER_SKILL]:
+            kept[(pair["a"], pair["b"])] = pair
+    overlaps = sorted(kept.values(), key=lambda o: (-o["similarity"], o["a"], o["b"]))
 
     line_units: dict[str, set[str]] = defaultdict(set)
     for unit in units:
         for instruction in unit.instructions:
-            for line in _text(root / instruction["path"]).splitlines():
-                normalized = " ".join(line.strip().lstrip("-*#> ").split())
-                if len(normalized) >= MIN_SHARED_LINE:
+            for line in scanner.texts.get(instruction["path"], "").splitlines():
+                normalized = " ".join(line.strip().lstrip("-*#>0123456789. ").split())
+                if len(normalized) >= MIN_SHARED_CHARS and len(normalized.split()) >= MIN_SHARED_WORDS:
                     line_units[normalized].add(unit.path)
-    repeated = sorted(
-        ({"line": line, "units": sorted(owners)} for line, owners in line_units.items() if len(owners) > 1),
-        key=lambda r: (-len(r["units"]), r["line"]),
-    )
+    repeated = sorted(({"line": line, "units": sorted(owners)} for line, owners in line_units.items() if len(owners) > 1),
+                      key=lambda r: (-len(r["units"]), r["line"]))
+
+    # Which units mention which content file, by file name.
+    names_to_paths: dict[str, list[str]] = defaultdict(list)
+    for _owner, item in files:
+        if item["kind"] != "subagent" and len(item["name"]) >= 5:
+            names_to_paths[item["name"].casefold()].append(item["path"])
+    text_owner: dict[str, str] = {}
+    instruction_paths: set[str] = set()
+    for unit in units:
+        for item in unit.instructions:
+            text_owner[item["path"]] = unit.path
+            instruction_paths.add(item["path"])
+        for item in unit.skills + unit.subagents + unit.host_artifacts:
+            text_owner[item["path"]] = unit.path
+        for item in unit.content:
+            if item["kind"] == "skill-file":
+                text_owner[item["path"]] = unit.path
+    referenced_by: dict[str, set[str]] = defaultdict(set)
+    dangling = []
+    for text_path, owner in sorted(text_owner.items()):
+        text = scanner.texts.get(text_path, "")
+        for token in set(FILE_TOKEN.findall(text)):
+            for target in names_to_paths.get(token.casefold(), []):
+                referenced_by[target].add(owner)
+        if text_path in instruction_paths:
+            base_dir = (root / text_path).parent
+            for match in PATH_REFERENCE.finditer(text):
+                target = (match.group(1) or match.group(2) or "").split("#")[0]
+                if not target or target.startswith(("/", "~", "$", "<", "@")):
+                    continue
+                if not (base_dir / target).exists() and not (root / target).exists():
+                    dangling.append({"in": text_path, "reference": target})
+    for unit in units:
+        for item in unit.content:
+            item["referenced_by"] = sorted(referenced_by.get(item["path"], set()))
 
     servers = Counter(s for u in units for t in u.tools for s in t["servers"])
     domains: dict[str, dict] = {}
     for unit in units:
-        entry = domains.setdefault(unit.domain, {"units": [], "content_files": 0, "content_bytes": 0})
-        entry["units"].append(unit.path)
+        domains.setdefault(unit.domain, {"units": [], "content_files": 0, "content_bytes": 0})["units"].append(unit.path)
     for unit in units:
         for item in unit.content:
-            entry = domains.setdefault(item["domain"] or "unassigned", {"units": [], "content_files": 0, "content_bytes": 0})
+            entry = domains.setdefault(item["domain"], {"units": [], "content_files": 0, "content_bytes": 0})
             entry["content_files"] += 1
             entry["content_bytes"] += item["bytes"]
 
-    always_loaded = sum(i["tokens"] for u in units for i in u.instructions)
     return {
         "schema_version": SCHEMA_VERSION,
         "root": str(root),
-        "domain_rules": rules,
         "summary": {
             "units": len(units),
             "skills": sum(len(u.skills) for u in units),
             "subagent_definitions": sum(len(u.subagents) for u in units),
+            "host_artifacts": sum(len(u.host_artifacts) for u in units),
             "tool_servers": len(servers),
             "content_files": sum(len(u.content) for u in units),
-            "instruction_tokens_total": always_loaded,
+            "instruction_tokens_sum": sum(i["tokens"] for u in units for i in u.instructions),
+            "description_tokens_sum": sum(_tokens(s["name"] + s["description"]) for u in units for s in u.skills + u.subagents),
             "duplicate_file_groups": len(duplicates),
+            "near_identical_groups": len(near),
+            "same_name_conflicts": len(same_name),
             "skill_name_collisions": len(collisions),
             "skill_description_overlaps": len(overlaps),
             "repeated_instruction_lines": len(repeated),
+            "dangling_references": len(dangling),
             "skipped_sensitive_files": sum(len(u.skipped_sensitive) for u in units),
+            "unreadable_paths": len(scanner.coverage["unreadable"]),
         },
-        "units": [unit.__dict__ for unit in units],
+        "coverage": scanner.coverage,
+        "units": [asdict(unit) for unit in units],
         "domains": domains,
         "tool_servers": dict(sorted(servers.items())),
         "duplicates": duplicates,
+        "near_identical": near,
+        "same_name_conflicts": same_name,
         "skill_collisions": collisions,
         "skill_overlaps": overlaps,
         "repeated_instruction_lines": repeated,
+        "dangling_references": dangling,
     }
 
 
-def co_occurrence(trace_path: Path) -> list[dict]:
-    """Share of sessions in which agent A ran directly before agent B.
+# -- traces ---------------------------------------------------------------
 
-    Each JSONL line carries ``session`` and ``agent``, optionally ``order``
-    or ``ts``. Lines without session or agent are ignored.
+def _order_value(event: dict) -> tuple[str, float] | None:
+    for key in ("order", "ts"):
+        value = event.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return ("number", float(value))
+        if isinstance(value, str):
+            text = value.strip()
+            try:
+                return ("number", float(text))
+            except ValueError:
+                pass
+            try:
+                moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return ("time", moment.timestamp())
+        return None
+    return None
+
+
+def traces(trace_path: Path, report: dict | None = None) -> dict:
+    """Usage per agent and direct successions, with shares relative to the first agent's sessions.
+
+    Each JSONL line carries ``session`` and ``agent``, optionally ``order`` or
+    ``ts``. A session is ordered by those keys only when every event has one of
+    the same kind (numbers, or ISO-8601 times); otherwise it keeps file order
+    and is counted as such.
     """
-    sessions: dict[str, list[tuple]] = defaultdict(list)
-    for number, line in enumerate(trace_path.read_text(encoding="utf-8").splitlines()):
-        line = line.strip()
-        if not line:
+    sessions: dict[str, list[tuple[int, dict]]] = defaultdict(list)
+    dropped = 0
+    for number, line in enumerate(trace_path.read_bytes().decode("utf-8", errors="replace").splitlines()):
+        if not line.strip():
             continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            dropped += 1
             continue
-        if not isinstance(event, dict) or not event.get("session") or not event.get("agent"):
+        if not isinstance(event, dict) or event.get("session") is None or event.get("agent") is None:
+            dropped += 1
             continue
-        key = event.get("order", event.get("ts", number))
-        rank = (0, float(key), "") if isinstance(key, (int, float)) and not isinstance(key, bool) else (1, 0.0, str(key))
-        sessions[str(event["session"])].append((rank, number, str(event["agent"])))
+        sessions[str(event["session"])].append((number, event))
+    file_ordered = 0
+    agent_sessions: dict[str, set[str]] = defaultdict(set)
+    agent_events: Counter[str] = Counter()
+    last_seen: dict[str, float] = {}
     pairs: Counter[tuple[str, str]] = Counter()
-    for events in sessions.values():
-        ordered = [agent for _key, _n, agent in sorted(events)]
+    for session, events in sessions.items():
+        keys = [_order_value(event) for _n, event in events]
+        if all(k is not None for k in keys) and len({k[0] for k in keys}) == 1:
+            ranked = sorted(zip(keys, events), key=lambda item: (item[0][1], item[1][0]))
+            ordered = [event for _k, (_n, event) in ranked]
+            if keys[0][0] == "time":
+                for key, (_n, event) in ranked:
+                    agent = str(event["agent"])
+                    last_seen[agent] = max(last_seen.get(agent, key[1]), key[1])
+        else:
+            file_ordered += 1
+            ordered = [event for _n, event in events]
+        agents = [str(event["agent"]) for event in ordered]
+        for agent in agents:
+            agent_sessions[agent].add(session)
+            agent_events[agent] += 1
         seen = set()
-        for first, second in zip(ordered, ordered[1:]):
+        for first, second in zip(agents, agents[1:]):
             if first != second and (first, second) not in seen:
                 seen.add((first, second))
                 pairs[(first, second)] += 1
     total = len(sessions) or 1
-    return [
-        {"first": a, "then": b, "sessions": count, "share": round(count / total, 3)}
-        for (a, b), count in sorted(pairs.items(), key=lambda item: (-item[1], item[0]))
+    successions = [
+        {"first": a, "then": b, "sessions": count,
+         "share_of_first_sessions": round(count / len(agent_sessions[a]), 3),
+         "share_of_all_sessions": round(count / total, 3)}
+        for (a, b), count in pairs.items()
     ]
+    successions.sort(key=lambda p: (-p["share_of_first_sessions"], -p["sessions"], p["first"], p["then"]))
+    usage = {}
+    for agent in sorted(agent_sessions):
+        usage[agent] = {"sessions": len(agent_sessions[agent]), "events": agent_events[agent]}
+        if agent in last_seen:
+            usage[agent]["last_seen"] = datetime.fromtimestamp(last_seen[agent], timezone.utc).isoformat()
+    result = {"sessions": len(sessions), "dropped_lines": dropped, "sessions_in_file_order": file_ordered,
+              "usage": usage, "successions": successions}
+    if report is not None:
+        names: dict[str, set[str]] = defaultdict(set)
+        for unit in report["units"]:
+            names[unit["path"].casefold()].add(unit["path"])
+            names[unit["path"].rsplit("/", 1)[-1].casefold()].add(unit["path"])
+            for sub in unit["subagents"]:
+                names[sub["name"].casefold()].add(f"{unit['path']} (subagent {sub['name']})")
+        matched = {agent: sorted(names[agent.casefold()]) for agent in usage if names.get(agent.casefold())}
+        used = {target for targets in matched.values() for target in targets}
+        result["agent_to_unit"] = matched
+        result["unmatched_trace_agents"] = [agent for agent in usage if agent not in matched]
+        result["units_without_events"] = sorted(u["path"] for u in report["units"] if u["path"] not in used)
+    return result
+
+
+def co_occurrence(trace_path: Path) -> list[dict]:
+    """Direct successions only."""
+    return traces(trace_path)["successions"]
+
+
+# -- output ---------------------------------------------------------------
+
+def _cell(value: object) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _listed(title: str, items: list, render) -> list[str]:
+    lines = ["", f"## {title}", ""]
+    lines += [render(item) for item in items[:50]] or ["None found."]
+    if len(items) > 50:
+        lines.append(f"- ... {len(items) - 50} more in the JSON report")
+    return lines
 
 
 def markdown(report: dict) -> str:
     s = report["summary"]
+    c = report["coverage"]
     out = [
         "# Agent system inventory", "",
         f"Root: `{report['root']}`", "",
         "## Summary", "",
         f"- Agent units: {s['units']}",
-        f"- Skills: {s['skills']}; subagent definitions: {s['subagent_definitions']}; tool servers: {s['tool_servers']}",
-        f"- Content files: {s['content_files']}; skipped sensitive files: {s['skipped_sensitive_files']}",
-        f"- Always-loaded instruction text across all units: about {s['instruction_tokens_total']} tokens",
-        f"- Duplicate file groups: {s['duplicate_file_groups']}; skill name collisions: {s['skill_name_collisions']}; "
-        f"overlapping skill descriptions: {s['skill_description_overlaps']}; repeated instruction lines: {s['repeated_instruction_lines']}",
-        "", "## Units", "",
-        "| Unit | Parent | Domain | Instructions (tokens) | Skills | Subagents | Tool servers | Content files |",
-        "|---|---|---|---|---|---|---|---|",
+        f"- Skills: {s['skills']}; subagent definitions: {s['subagent_definitions']}; host commands and rules: "
+        f"{s['host_artifacts']}; tool servers: {s['tool_servers']}",
+        f"- Content files: {s['content_files']}; skipped as possibly sensitive: {s['skipped_sensitive_files']}; "
+        f"unreadable paths: {s['unreadable_paths']}",
+        f"- Sum of instruction text across all units: about {s['instruction_tokens_sum']} tokens "
+        "(a routed system never loads all of it at once)",
+        f"- Sum of skill and subagent descriptions: about {s['description_tokens_sum']} tokens "
+        "(roughly what a folded agent sees before it loads any skill)",
+        f"- Identical file groups: {s['duplicate_file_groups']}; near-identical: {s['near_identical_groups']}; "
+        f"same name, different content: {s['same_name_conflicts']}",
+        f"- Skill name collisions: {s['skill_name_collisions']}; overlapping skill descriptions: "
+        f"{s['skill_description_overlaps']}; repeated instruction lines: {s['repeated_instruction_lines']}; "
+        f"references to missing paths: {s['dangling_references']}",
+        "", "## Coverage", "",
+        "Check these before trusting the unit list.", "",
+        f"- Unreadable paths: {len(c['unreadable'])}",
+        f"- Symbolic links skipped: {len(c['skipped_symlinks'])}",
+        f"- Possible units (only a generic prompt.md or instructions.md): {len(c['possible_units'])}",
+        f"- Units below the depth limit, not scanned as units: {len(c['units_below_max_depth'])}",
+        f"- Units inside a knowledge or examples folder: {len(c['units_inside_knowledge_folders'])}",
     ]
+    details = (
+        ("Unreadable", [f"`{i['path']}` ({i['error']})" for i in c["unreadable"]]),
+        ("Possible units", [f"`{i['path']}` ({', '.join(i['markers'])})" for i in c["possible_units"]]),
+        ("Below the depth limit", [f"`{i['path']}`" for i in c["units_below_max_depth"]]),
+        ("Inside knowledge or examples folders", [f"`{p}`" for p in c["units_inside_knowledge_folders"]]),
+        ("Symbolic links", [f"`{p}`" for p in c["skipped_symlinks"]]),
+    )
+    for title, items in details:
+        if items:
+            out += ["", f"### {title}", ""] + [f"- {item}" for item in items[:50]]
+            if len(items) > 50:
+                out.append(f"- ... {len(items) - 50} more in the JSON report")
+    out += ["", "## Units", "",
+            "| Unit | Parent | Domain | Instruction tokens | Skills | Subagents | Tool servers | Content files | Warnings |",
+            "|---|---|---|---|---|---|---|---|---|"]
     for unit in report["units"]:
         servers = sorted({srv for tool in unit["tools"] for srv in tool["servers"]})
-        out.append(
-            f"| `{unit['path']}` | {unit['parent'] or '-'} | {unit['domain']} | "
-            f"{sum(i['tokens'] for i in unit['instructions'])} | {len(unit['skills'])} | {len(unit['subagents'])} | "
-            f"{', '.join(servers) or '-'} | {len(unit['content'])} |"
-        )
+        cells = (f"`{unit['path']}`", unit["parent"] or "-", unit["domain"],
+                 sum(i["tokens"] for i in unit["instructions"]), len(unit["skills"]), len(unit["subagents"]),
+                 ", ".join(servers) or "-", len(unit["content"]), "; ".join(unit["warnings"]) or "-")
+        out.append("| " + " | ".join(_cell(v) for v in cells) + " |")
     out += ["", "## Domains", "", "| Domain | Units | Content files | Bytes |", "|---|---|---|---|"]
     for name, entry in sorted(report["domains"].items()):
-        out.append(f"| {name} | {len(entry['units'])} | {entry['content_files']} | {entry['content_bytes']} |")
-    sections = (
-        ("Duplicate files across units", report["duplicates"], lambda d: f"- {', '.join(f'`{p}`' for p in d['paths'])}"),
-        ("Skill name collisions", report["skill_collisions"],
-         lambda c: f"- `{c['name']}` ({'identical' if c['identical'] else 'different content'}): {', '.join(f'`{p}`' for p in c['paths'])}"),
-        ("Overlapping skill descriptions", report["skill_overlaps"],
-         lambda o: f"- {o['similarity']}: `{o['a']}` and `{o['b']}`"),
-        ("Instruction lines repeated in several units", report["repeated_instruction_lines"],
-         lambda r: f"- {len(r['units'])} units: {r['line'][:160]}"),
-        ("Agents that run one after another", report.get("co_occurrence", []),
-         lambda p: f"- `{p['first']}` then `{p['then']}` in {p['sessions']} sessions ({p['share']:.0%})"),
-    )
-    for title, items, render in sections:
-        out += ["", f"## {title}", ""]
-        out += [render(item) for item in items[:50]] or ["None found."]
-        if len(items) > 50:
-            out.append(f"- ... {len(items) - 50} more in the JSON report")
+        out.append(f"| {_cell(name)} | {len(entry['units'])} | {entry['content_files']} | {entry['content_bytes']} |")
+    shared = [(i["path"], i["referenced_by"]) for u in report["units"] for i in u["content"] if len(i["referenced_by"]) > 1]
+    out += _listed("Identical files", report["duplicates"],
+                   lambda d: f"- {len(d['units'])} units: {', '.join(f'`{p}`' for p in d['paths'])}")
+    out += _listed("Near-identical files", report["near_identical"],
+                   lambda d: f"- {', '.join(f'`{p}`' for p in d['paths'])} ({d['difference']})")
+    out += _listed("Same name, different content", report["same_name_conflicts"],
+                   lambda d: f"- `{d['name']}`, {d['versions']} versions: {', '.join(f'`{p}`' for p in d['paths'])}")
+    out += _listed("Skill name collisions", report["skill_collisions"],
+                   lambda x: f"- `{x['name']}` ({x['scope']}, {'identical' if x['identical'] else 'different content'}): "
+                             f"{', '.join(f'`{p}`' for p in x['paths'])}")
+    out += _listed("Overlapping skill descriptions (shared words; a hint, not a verdict)", report["skill_overlaps"],
+                   lambda o: f"- {o['similarity']}: `{o['a']}` and `{o['b']}`")
+    out += _listed("Instruction lines repeated in several units", report["repeated_instruction_lines"],
+                   lambda r: f"- {len(r['units'])} units: {r['line'][:160]}")
+    out += _listed("References to missing paths", report["dangling_references"],
+                   lambda d: f"- `{d['in']}` names `{d['reference']}`")
+    out += _listed("Content files mentioned by several units", shared,
+                   lambda pair: f"- `{pair[0]}`: {', '.join(pair[1])}")
+    t = report.get("traces")
+    if t:
+        out += _listed("Agent usage from traces", list(t["usage"].items()),
+                       lambda kv: f"- `{kv[0]}`: {kv[1]['sessions']} sessions, {kv[1]['events']} events"
+                                  + (f", last seen {kv[1]['last_seen']}" if "last_seen" in kv[1] else ""))
+        out += _listed("Agents that run directly after one another", t["successions"],
+                       lambda p: f"- `{p['first']}` then `{p['then']}`: {p['sessions']} sessions, "
+                                 f"{p['share_of_first_sessions']:.0%} of the sessions of `{p['first']}` "
+                                 f"({p['share_of_all_sessions']:.0%} of all sessions)")
+        out += _listed("Trace agents without a matching unit", t.get("unmatched_trace_agents", []), lambda a: f"- `{a}`")
+        out += _listed("Units without trace events", t.get("units_without_events", []), lambda a: f"- `{a}`")
+        out += ["", f"Trace sessions: {t['sessions']}; dropped lines: {t['dropped_lines']}; "
+                    f"sessions kept in file order because order keys were missing or mixed: {t['sessions_in_file_order']}"]
     sensitive = [p for u in report["units"] for p in u["skipped_sensitive"]]
     if sensitive:
         out += ["", "## Skipped as possibly sensitive (not opened)", ""] + [f"- `{p}`" for p in sensitive]
@@ -506,11 +858,32 @@ def _load_rules(path: Path | None) -> dict[str, list[str]]:
     return rules
 
 
-def _guard_output(root: Path, output: Path | None) -> None:
-    if output is not None:
-        resolved = output.resolve()
-        if resolved == root or root in resolved.parents:
-            raise ValueError(f"refusing to write inside the scanned root: {output}")
+def _inside(root: Path, output: Path) -> bool:
+    resolved = output.resolve()
+    if resolved == root or root in resolved.parents:
+        return True
+    # Case-insensitive volumes: compare folded paths and real directory identities.
+    folded_root, folded = str(root).casefold(), str(resolved).casefold()
+    if folded == folded_root or folded.startswith(folded_root.rstrip("/") + "/"):
+        return True
+    for ancestor in (resolved.parent, *resolved.parent.parents):
+        try:
+            if ancestor.exists() and os.path.samefile(ancestor, root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _check_output(root: Path, output: Path | None) -> None:
+    if output is None:
+        return
+    if _inside(root, output):
+        raise ValueError(f"refusing to write inside the scanned root: {output}")
+    if output.is_dir():
+        raise ValueError(f"output path is a directory: {output}")
+    if not output.resolve().parent.is_dir():
+        raise ValueError(f"output directory does not exist: {output.parent}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -518,24 +891,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("root", type=Path, help="directory that contains the agents")
     parser.add_argument("--domains", type=Path, help="JSON file mapping domain names to path patterns")
     parser.add_argument("--traces", type=Path, help="JSONL file with one {session, agent[, order|ts]} event per line")
-    parser.add_argument("--max-depth", type=int, default=4, help="directory depth searched for agent units")
+    parser.add_argument("--max-depth", type=int, default=None, help="deepest directory level treated as a unit")
     parser.add_argument("--json", type=Path, dest="json_out", help="write the JSON report here")
     parser.add_argument("--markdown", type=Path, dest="markdown_out", help="write the Markdown report here")
     args = parser.parse_args(argv)
     try:
         root = args.root.resolve()
         for output in (args.json_out, args.markdown_out):
-            _guard_output(root, output)
+            _check_output(root, output)
         report = scan(root, max_depth=args.max_depth, domain_rules=_load_rules(args.domains))
         if args.traces:
-            report["co_occurrence"] = co_occurrence(args.traces)
+            report["traces"] = traces(args.traces, report)
+        if args.json_out:
+            args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.markdown_out:
+            args.markdown_out.write_text(markdown(report), encoding="utf-8")
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"agent-inventory: {error}", file=sys.stderr)
         return 2
-    if args.json_out:
-        args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if args.markdown_out:
-        args.markdown_out.write_text(markdown(report), encoding="utf-8")
     if not args.json_out and not args.markdown_out:
         sys.stdout.write(markdown(report))
     return 0

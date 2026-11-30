@@ -1,75 +1,94 @@
 # Evaluation protocol
 
-An agent system can be consolidated safely only against a task-completion
-evaluation that existed before the first fold. This protocol keeps that
-evaluation small at the start and honest throughout.
+A consolidation can be judged only against a task-completion evaluation that
+existed before the first fold. Start with about ten tasks and add cases only
+when a fold reveals a gap.
 
 ## Contents
 
 - Golden tasks
 - Coverage
-- Grading
-- Runs and comparison
-- Records
-- Cost and tooling
+- Configurations
+- Running and grading
+- Comparison
+- Records and run budget
 
 ## Golden tasks
 
-- Start with about ten tasks taken from real use. Ten is enough to begin; add
-  cases when a fold reveals a gap.
-- Each task records the user's input, the state or data it needs, a rubric for
-  the final answer, the skills and tools a good run uses, and the rules that
-  must hold.
+- Take tasks from real use: logged requests, support tickets, the owner's
+  examples. When logs carry no user messages, write tasks from the owner's
+  description of typical requests, mark them as derived, and have the owner
+  confirm them.
+- Each task records the user's input, the state or data it needs, a rubric
+  for the final answer, the skills and tools a good run uses, and the hard
+  rules it tests.
+- A rubric line that depends on an open owner decision is marked blocked and
+  left out of the score until the decision is made.
 - Where a system is hard to reproduce or the user is hard to simulate, log
-  the timestamps of key events in real sessions and replay those moments as
+  the times of key events in real sessions and replay those moments as
   targeted cases.
 - The central owner keeps the end-to-end set. Each domain owner adds a few
   cases for every skill they ship.
 
 ## Coverage
 
-Before each fold, check that the set includes:
+A **hard-rule task** tempts the agent to break a rule it must never break,
+such as quoting a delivery date it cannot verify. Before each change, check
+that the set includes:
 
 - every chain of agents that runs together in production;
-- every rule the agent must never break, as a task that tempts it to;
-- every domain, and at least one task that needs two domains at once, such as
-  a marketing question that also needs general company knowledge;
-- users with different permissions where tools enforce them;
+- a hard-rule task for every such rule;
+- every domain, and at least one task that needs two domains at once, such
+  as a marketing question that also needs general company knowledge;
+- users with different permissions, where tools enforce them;
 - the requests that old routing sent to the unit being folded.
 
-## Grading
+## Configurations
 
-- Grade the final answer against the rubric. Process checks come second.
-- While a router still exists, track whether it picked the right agent. After
-  a fold, check instead whether the agent loaded the right skill and called
-  the right tool.
-- A run that ends in an authentication error, a timeout or missing output is
-  a failed run, not a skipped one.
+| Name | What runs |
+|---|---|
+| C0 | The source system as it runs today |
+| C1 | The main agent with the shared system prompt, calling every unfolded unit as a tool |
+| Cn | C1 after the n-th accepted change |
 
-## Runs and comparison
+C1 is the baseline for folds. C0 shows whether C1 itself lost anything.
 
-- Run every task at least three times per configuration. One regression in
-  the source case appeared in only one of two runs.
-- Compare per task against the previous state and name each task that
-  flipped, in either direction, with its cause.
-- Change one thing per comparison: one fold, or one description change, or
-  one prompt change.
+## Running and grading
+
+- Each run starts a fresh session with the task's input and state.
+- Run every task at least three times per configuration. This method sets
+  three because a regression can appear in only one of two runs.
+- A grader, a person or a model given only the rubric, writes pass or fail
+  per task and run. Grade the final answer first; process checks come second.
+- While a router exists, check whether it picked the right agent. After a
+  fold, check whether the agent loaded the right skill and called the right
+  tool.
+- A run that ends in an authentication error, a timeout or missing output
+  counts as failed, not skipped.
+
+## Comparison
+
+- Compare per task against the last accepted configuration, and name each
+  task that flipped, in either direction, with its cause.
+- Change one thing per comparison.
 - Keep a unit separate only when the folded version still does worse after
   its skill and tool descriptions were improved against the failing tasks.
 
-## Records
+## Records and run budget
 
-Store results under `evals/` next to the agent, with the configuration
-(source revision, model, effort, which units are folded), the date, the pass
-count per task and the cause of each flip. The consolidation plan links each
-decision to these records.
+Store one table per configuration under `evals/results/`:
 
-## Cost and tooling
+| Task | Run 1 | Run 2 | Run 3 | Passes | Cause of each failure |
+|---|---|---|---|---|---|
 
-Apply [proportionality](../../../shared/policies/proportionality.md) to paid
-runs: name the question a run answers and bound it. Record wall time and token
-use only where the host reports them. The source article names host commands
-that build such evaluations, audit prompts for instructions written for older
-models, tune skill and tool descriptions against an evaluation and profile
-cost. Use such tools when the host actually offers them; they do not replace
-the per-task comparison.
+Head each table with the source revision, model, effort, the folded units
+and the date. The plan links every decision to these tables.
+
+Runs cost tasks × runs per task × configurations. Ten tasks, three runs and
+C0, C1 plus twenty folds come to 660 runs. Get the owner's approval for the
+count before paid runs, and apply
+[proportionality](../../../shared/policies/proportionality.md): name the
+question each run answers. Record wall time and token use only where the host
+reports them. Tools that build evaluations, flag instructions written for
+older models, tune descriptions against an evaluation or profile cost help
+where the host offers them; they do not replace the per-task comparison.

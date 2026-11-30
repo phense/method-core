@@ -57,12 +57,12 @@ Both plugins expose the same nine shared support skills under their own namespac
 
 ## Consolidating agent systems
 
-The [single agent loop policy](shared/policies/single-agent-loop.md) makes one main agent with skills, tools and searchable knowledge the default, and names the three conditions under which a separate agent context is still justified. Delegation and proportionality link to it. The `consolidating-agents` skill applies the policy to an existing system, for example a folder of twenty agent subfolders spread over a few knowledge domains: it inventories the system, maps the domains, builds a task-completion evaluation, folds one agent at a time and keeps a subagent only where the folded version measurably does worse.
+The [single agent loop policy](shared/policies/single-agent-loop.md) makes one main agent with skills, tools and searchable knowledge the default, and names the five justifications (three measured conditions and two standing uses) for a separate agent context. Delegation and proportionality link to it. The `consolidating-agents` skill applies the policy to an existing system, for example a folder of twenty agent subfolders spread over a few knowledge domains: it inventories the system, maps the domains, builds a task-completion evaluation, folds one agent at a time and keeps a subagent only where the folded version measurably does worse.
 
-The bundled scanner is read-only, never follows symbolic links and never opens files whose names suggest credentials:
+The bundled scanner is read-only, never follows symbolic links, never opens files whose paths suggest credentials and lists every path it could not read:
 
 ```sh
-python3 scripts/agent-inventory /path/to/system --domains rules.json --markdown /tmp/inventory.md --json /tmp/inventory.json
+python3 scripts/agent-inventory /path/to/system --domains rules.json --traces events.jsonl --markdown /path/to/target/inventory/inventory.md
 ```
 
 ## Development and verification
