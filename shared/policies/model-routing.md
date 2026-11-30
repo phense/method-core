@@ -45,3 +45,6 @@ integration—not token price alone. Use `fast` only for fully specified
 mechanical work, `standard` for normal multi-file work and review, and `strong`
 for design judgment, difficult debugging, integration, and final review. A
 cheaper tier is not economical when predictable rework costs more turns.
+Each delegation also returns a lossy summary and adds a nested loop's latency;
+the [single agent loop policy](single-agent-loop.md) names when a separate
+context still pays off.

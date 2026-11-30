@@ -59,7 +59,7 @@
           "source_path": "skills/dispatching-parallel-agents/SKILL.md",
           "destination_path": "skills/dispatching-parallel-agents/SKILL.md",
           "source_sha256": "1968923066f3b707eb01d1992cdf4c42284c3855f70253b9cd5000ff45fca13c",
-          "destination_sha256": "340659cce89cc6d8dad13f754f1ebe2523460d75fde4e7c998020ea2ebba37d4",
+          "destination_sha256": "bb06d6141806ba9ff413cdbdb018d0e13069ade210162f51b805a17a78087b90",
           "modification_status": "adapted"
         },
         {
@@ -210,7 +210,14 @@
       "shared/policies/reader-oriented-output.md",
       "shared/writing/**",
       "templates/documentation/**",
-      "skills/documentation-pdf/SKILL.md"
+      "skills/documentation-pdf/SKILL.md",
+      "shared/policies/single-agent-loop.md",
+      "scripts/agent_inventory.py",
+      "scripts/agent-inventory",
+      "skills/consolidating-agents/SKILL.md",
+      "skills/consolidating-agents/references/evaluation.md",
+      "skills/consolidating-agents/references/target-layout.md",
+      "templates/consolidation/plan.md"
     ],
     "scope": "These paths are original implementation. All adapted destinations are enumerated separately in sources; no upstream runtime is bundled."
   }
