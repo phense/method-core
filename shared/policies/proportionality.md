@@ -18,8 +18,8 @@ lifecycle, introduce a controller, or waive correctness requirements.
   checks of fixes. Another complete review requires a new material risk or
   changed integration boundary. Mechanical work stays with the coordinator.
 - Delegate only when a separate context meets the
-  [single agent loop](single-agent-loop.md) policy and the independent task
-  saves meaningful time. Prefer concise briefs and reports; do not add agents,
+  [single agent loop](single-agent-loop.md) policy: for parallel work when it
+  saves meaningful time, for verification when independence is required. Prefer concise briefs and reports; do not add agents,
   stronger models or parallel runs merely because they are available.
 - Respect the user's subscription, effort permissions and stated time or usage
   limits. Do not infer available quota or cost when telemetry is unavailable.

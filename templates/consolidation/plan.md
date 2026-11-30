@@ -29,11 +29,13 @@
 ## Unit decisions
 
 Decision is the end state. Status is one of: planned, called as tool,
-blocked (<conflict ID>), folded, accepted, kept separate, archived.
+blocked (<conflict ID>), folded (change made, evaluation pending), accepted
+(comparison passed), kept separate, archived. A retired unit goes from planned
+to archived once the owner agrees.
 
-| Unit | Decision | Destination | Evidence | Status |
-|---|---|---|---|---|
-| <unit path or subagent> | <becomes the main agent / fold into skills / fold into tools / merge first / keep separate / retire> | <skills, tools, knowledge, project> | <inventory finding, trace share, policy justification, evaluation record> | <status> |
+| Unit | Merge with | Decision | Destination | Evidence | Status |
+|---|---|---|---|---|---|
+| <unit path or subagent> | <units or -> | <becomes the main agent / fold into skills / fold into tools / keep separate / retire> | <skills, tools, knowledge, project> | <inventory finding, trace share, policy justification, evaluation record> | <status> |
 
 ## File moves
 
@@ -54,17 +56,17 @@ name only).
 ## Evaluation
 
 - Golden set: <path, number of tasks, derived tasks confirmed by the owner, coverage gaps>
-- Approved run budget: <tasks × runs × configurations, approved by, date>
+- Approved run budget: <tasks × runs × (configurations + re-run allowance), approved by, date>
 
 | Step | Change | Configuration | Passes | Flipped tasks and cause | Decision |
 |---|---|---|---|---|---|
 | C0 | Source system | <revision, model, effort> | <passed/total over runs> | - | baseline |
-| C1 | Main agent calling every unit as a tool | <revision, model, effort> | <passed/total> | <task: C0 → C1, cause> | <accept / fix> |
-| <n> | <one change> | <revision, model, effort> | <passed/total> | <task: before → after, cause> | <keep / revert / keep separate> |
+| C1 | Main agent calling every unit as a tool | <revision, model, effort> | <passed/total> | <task: C0 → C1, cause> | <accept / revert> |
+| <n> | <one change> | <revision, model, effort> | <passed/total> | <task: before → after, cause> | <accept / revert / keep separate> |
 
 ## Kept subagents
 
-| Subagent | Policy justification | Measured advantage | Response schema | Caller |
+| Subagent | Policy justification | Evidence (measured advantage, or documented need for a standing use) | Response schema | Caller |
 |---|---|---|---|---|
 | <name> | <context bloat / parallel work / selection or rule conflict / black-box verification / permission boundary> | <record path and difference> | <schema path> | <main agent> |
 

@@ -18,10 +18,10 @@ A worker gets its own context only when one of the justifications in the
 [single agent loop policy](../../shared/policies/single-agent-loop.md) holds;
 for delegation these are usually disposable parallel work, black-box
 verification or measured context bloat. Otherwise the coordinator does the
-work in its own loop. Split by
-context, not by problem type: each worker needs little from the rest of the
-task and returns a compact report. The coordinator keeps the conversation with
-the user and checks every conclusion against the actual evidence.
+work in its own loop. Split by context, not by problem type: each worker needs
+little from the rest of the task and returns a compact report. The
+coordinator keeps the conversation with the user and checks every conclusion
+against the actual evidence.
 
 ## Independence gate
 

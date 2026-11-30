@@ -58,8 +58,9 @@ is recorded. The first three are conditions; the last two are standing uses.
 3. **Selection or rule conflict.** The single agent keeps choosing the wrong
    tools, or its instructions contradict each other.
 4. **Black-box verification.** A check must not see the author's reasoning.
-5. **Permission boundary.** Access must be separated in a way a check inside
-   a tool cannot enforce.
+5. **Permission boundary.** The article counts modular permission assignment
+   among the fitting uses; this method reads it narrowly: access must be
+   separated in a way a check inside a tool cannot enforce.
 
 This method's own addition to conditions 1 and 3: first try the single-loop
 fix (progressive disclosure, shorter tool results, note-taking; regrouping
@@ -71,7 +72,8 @@ measured, keep the separate agent only if the folded version scores worse.
 ## How a retained subagent runs
 
 - Use the simplest pattern that fits, such as one generator with one
-  verifier, or one orchestrator with flat subagents. Do not nest further.
+  verifier, or one orchestrator with flat subagents. This method adds: do not
+  nest further.
 - The main agent calls the subagent like a tool and keeps the conversation
   with the user. Hand the conversation over completely only when the subagent
   itself must talk to the user.

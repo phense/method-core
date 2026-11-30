@@ -125,8 +125,10 @@ owner what counts as a project: ongoing work, a team, or a business unit.
 ## Kept subagents
 
 Each file in `agents/` states in its own section the policy justification it
-meets, the evaluation result that showed the folded version doing worse, its
-response schema and who calls it. The main agent calls it like a tool and
+meets and its evidence, its response schema and who calls it. For the three
+conditions the evidence is the evaluation result that showed the folded
+version doing worse; for a standing use it is the documented need for
+independence or for the access boundary. The main agent calls it like a tool and
 keeps the conversation. A subagent without that section is a candidate for
 the next fold.
 

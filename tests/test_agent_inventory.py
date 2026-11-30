@@ -123,7 +123,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_markdown_names_the_findings(self) -> None:
         text = agent_inventory.markdown(self.report)
-        for phrase in ("Agent units: 5", "Skill name collisions", "`newsletter` (across units, different content)", "Skipped as possibly sensitive"):
+        for phrase in ("Agent units: 5", "Skill name collisions", "skill `newsletter` (across units, different content)", "Skipped as possibly sensitive"):
             self.assertIn(phrase, text)
 
 
@@ -180,12 +180,16 @@ class RegressionTests(unittest.TestCase):
     def test_credential_paths_are_skipped_and_ordinary_names_are_kept(self) -> None:
         write(self.root / "bot" / "AGENTS.md", "# Bot\n")
         secret = ["client_secret.json", "service-account.json", "prod-secrets.yaml", "api-keys.json", "auth.json",
-                  "kubeconfig.yaml", "secrets/prod.yaml", "credentials/gcp.json", ".env.local", "oauth-token.json"]
+                  "kubeconfig.yaml", "secrets/prod.yaml", "credentials/gcp.json", ".env.local", "oauth-token.json",
+                  "my-passwords.txt", "db-password.txt", "private-key.json", "gcp-sa-key.json"]
         ordinary = ["token-pricing.md", "tokenizer-guide.md", "password-policy.md", ".env.example"]
         for name in secret + ordinary:
             write(self.root / "bot" / name, "value\n")
-        unit = self.scan()["units"][0]
-        self.assertEqual(sorted(f"bot/{n}" for n in secret), sorted(unit["skipped_sensitive"]))
+        report = self.scan()
+        unit = report["units"][0]
+        folders = [n for n in secret if "/" in n]
+        self.assertEqual(sorted(f"bot/{n}" for n in secret if n not in folders), sorted(unit["skipped_sensitive"]))
+        self.assertEqual(["bot/credentials", "bot/secrets"], sorted(report["coverage"]["skipped_sensitive_dirs"]))
         kept = {c["path"] for c in unit["content"]}
         self.assertTrue({f"bot/{n}" for n in ordinary if n.endswith(".md")} <= kept)
 
@@ -271,6 +275,116 @@ class RegressionTests(unittest.TestCase):
         report = self.scan()
         self.assertEqual(3000, report["summary"]["content_files"])
         self.assertLess(time.perf_counter() - start, 10)
+
+
+class SecondReviewTests(unittest.TestCase):
+    """Defects reproduced by the verification of the first fixes."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "system"
+        self.root.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_long_lines_do_not_slow_the_scan(self) -> None:
+        write(self.root / "bot" / "AGENTS.md", "# Bot\n" + "ab" * 200_000 + "\n")
+        import time
+        start = time.perf_counter()
+        agent_inventory.scan(self.root)
+        self.assertLess(time.perf_counter() - start, 5)
+
+    def test_malformed_tool_configs_are_recorded_not_fatal(self) -> None:
+        write(self.root / "a" / "AGENTS.md", "# A\n")
+        write(self.root / "a" / ".mcp.json", '{"mcpServers": {"x": ' + "9" * 5000 + "}}")
+        write(self.root / "b" / "AGENTS.md", "# B\n")
+        write(self.root / "b" / ".mcp.json", "[" * 200_000)
+        units = {u["path"]: u for u in agent_inventory.scan(self.root)["units"]}
+        self.assertEqual("unreadable configuration", units["a"]["tools"][0]["error"])
+        self.assertEqual("unreadable configuration", units["b"]["tools"][0]["error"])
+
+    def test_sensitive_paths_are_never_read(self) -> None:
+        write(self.root / "bot" / "AGENTS.md", "# Bot\n")
+        write(self.root / "bot" / "agents" / "client_secret.md", "---\nname: s\ndescription: SECRET_A\n---\n")
+        write(self.root / "bot" / "skills" / "secrets" / "SKILL.md", skill("secrets", "SECRET_B"))
+        write(self.root / "bot" / "secrets" / "AGENTS.md", "SECRET_C\n")
+        write(self.root / "bot" / "skills" / "ok" / "SKILL.md", skill("ok", "fine"))
+        write(self.root / "bot" / "skills" / "ok" / ".secrets" / "config.json", "SECRET_D")
+        opened = []
+        original = Path.read_bytes
+        def spy(path):
+            opened.append(str(path))
+            return original(path)
+        Path.read_bytes = spy
+        try:
+            report = agent_inventory.scan(self.root)
+        finally:
+            Path.read_bytes = original
+        self.assertEqual([], [p for p in opened if "secret" in p.lower()])
+        self.assertNotIn("SECRET_", json.dumps(report))
+
+    def test_subagent_collisions_and_identical_prompts_are_reported(self) -> None:
+        for unit, text in (("a", "Audit invoices."), ("b", "Audit receipts.")):
+            write(self.root / unit / "AGENTS.md", "# Same prompt\n")
+            write(self.root / unit / ".claude" / "agents" / "auditor.md",
+                  f"---\nname: auditor\ndescription: {text}\n---\n")
+        report = agent_inventory.scan(self.root)
+        self.assertEqual([("subagent", "auditor", False)],
+                         [(c["kind"], c["name"], c["identical"]) for c in report["skill_collisions"]])
+        self.assertEqual([["a/AGENTS.md", "b/AGENTS.md"]], [d["paths"] for d in report["duplicates"]])
+
+    def test_blank_and_generic_files_are_not_conflicts(self) -> None:
+        for unit in ("a", "b"):
+            write(self.root / unit / "AGENTS.md", f"# {unit}\n")
+            write(self.root / unit / "docs" / "README.md", f"Readme of {unit}\n")
+        write(self.root / "a" / "docs" / "blank.md", "\n")
+        write(self.root / "b" / "docs" / "blank.md", "  \r\n")
+        report = agent_inventory.scan(self.root)
+        self.assertEqual([], report["near_identical"])
+        self.assertEqual([], report["same_name_conflicts"])
+
+    def test_a_documentation_page_in_an_agents_folder_is_not_a_subagent(self) -> None:
+        write(self.root / "docs" / "agents" / "overview.md", "---\nname: Overview\ntitle: Our agents\n---\n")
+        self.assertEqual([], agent_inventory.scan(self.root)["units"])
+
+    def test_dot_folders_and_files_outside_units_are_counted(self) -> None:
+        write(self.root / ".hidden-bot" / "AGENTS.md", "# Hidden\n")
+        write(self.root / "loose.md", "outside\n")
+        write(self.root / "cmd" / ".claude" / "commands" / "git" / "commit.md", "Commit.\n")
+        report = agent_inventory.scan(self.root)
+        self.assertEqual([".hidden-bot"], report["coverage"]["skipped_dot_dirs"])
+        self.assertEqual(1, report["coverage"]["files_outside_units"])
+        self.assertEqual(["cmd/.claude/commands/git/commit.md"],
+                         [a["path"] for u in report["units"] for a in u["host_artifacts"]])
+
+    def test_symlinks_are_listed_once(self) -> None:
+        outside = Path(self.tmp.name) / "outside"
+        write(outside / "x" / "SKILL.md", skill("x", "x"))
+        write(self.root / "bot" / "AGENTS.md", "# Bot\n")
+        (self.root / "bot" / "skills").mkdir()
+        (self.root / "bot" / "skills" / "x").symlink_to(outside / "x", target_is_directory=True)
+        self.assertEqual(["bot/skills/x"], agent_inventory.scan(self.root)["coverage"]["skipped_symlinks"])
+
+    def test_nan_orders_fall_back_to_file_order_and_last_seen_uses_every_timestamp(self) -> None:
+        trace = Path(self.tmp.name) / "events.jsonl"
+        trace.write_text("\n".join([
+            '{"session": "n", "agent": "a", "order": NaN}', '{"session": "n", "agent": "b", "order": 1}',
+            '{"session": "n", "agent": "c", "order": 0}',
+            '{"session": "t", "agent": "a", "ts": "2026-11-30T10:00:05Z"}', '{"session": "t", "agent": "b"}',
+        ]) + "\n", encoding="utf-8")
+        result = agent_inventory.traces(trace)
+        pairs = {(p["first"], p["then"]) for p in result["successions"]}
+        self.assertEqual({("a", "b"), ("b", "c")}, pairs)
+        self.assertEqual(2, result["sessions_in_file_order"])
+        self.assertEqual("2026-11-30T10:00:05+00:00", result["usage"]["a"]["last_seen"])
+
+    def test_missing_trace_file_fails_before_scanning(self) -> None:
+        write(self.root / "bot" / "AGENTS.md", "# Bot\n")
+        result = subprocess.run([sys.executable, str(ROOT / "scripts" / "agent-inventory"), str(self.root),
+                                 "--traces", str(Path(self.tmp.name) / "missing.jsonl")], capture_output=True, text=True)
+        self.assertEqual(2, result.returncode)
+        self.assertIn("trace file not found", result.stderr)
 
 
 class TraceTests(unittest.TestCase):

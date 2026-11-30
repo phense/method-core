@@ -1,8 +1,8 @@
 # Evaluation protocol
 
 A consolidation can be judged only against a task-completion evaluation that
-existed before the first fold. Start with about ten tasks and add cases only
-when a fold reveals a gap.
+existed before the first fold. Start with about ten tasks. Add cases when the
+coverage check or a fold reveals a gap, and with each new skill.
 
 ## Contents
 
@@ -51,7 +51,9 @@ that the set includes:
 | C1 | The main agent with the shared system prompt, calling every unfolded unit as a tool |
 | Cn | C1 after the n-th accepted change |
 
-C1 is the baseline for folds. C0 shows whether C1 itself lost anything.
+C1 is the baseline for folds. C0 shows whether C1 itself lost anything. A
+description change made while a fold is not yet accepted is compared against
+the same last accepted configuration.
 
 ## Running and grading
 
@@ -70,7 +72,9 @@ C1 is the baseline for folds. C0 shows whether C1 itself lost anything.
 
 - Compare per task against the last accepted configuration, and name each
   task that flipped, in either direction, with its cause.
-- Change one thing per comparison.
+- Change one thing per comparison. This method's only exception: small units
+  that share no chain may be folded as one batch with the owner's consent; a
+  failed batch is split and folded unit by unit.
 - Keep a unit separate only when the folded version still does worse after
   its skill and tool descriptions were improved against the failing tasks.
 
@@ -84,11 +88,18 @@ Store one table per configuration under `evals/results/`:
 Head each table with the source revision, model, effort, the folded units
 and the date. The plan links every decision to these tables.
 
-Runs cost tasks × runs per task × configurations. Ten tasks, three runs and
-C0, C1 plus twenty folds come to 660 runs. Get the owner's approval for the
-count before paid runs, and apply
-[proportionality](../../../shared/policies/proportionality.md): name the
+Runs cost tasks × runs per task × (configurations + re-runs). Ten tasks,
+three runs, C0, C1 and twenty folds come to 660 runs; an allowance of one
+re-run per fold adds 600. Get the owner's approval for the count, including
+the allowance, before paid runs, and ask again once the allowance is used up.
+Apply [proportionality](../../../shared/policies/proportionality.md): name the
 question each run answers. Record wall time and token use only where the host
-reports them. Tools that build evaluations, flag instructions written for
-older models, tune descriptions against an evaluation or profile cost help
-where the host offers them; they do not replace the per-task comparison.
+reports them.
+
+Where the host offers them, these tools help without replacing the per-task
+comparison:
+
+- an evaluation builder;
+- a prompt audit that flags instructions written for older models;
+- a tuner that improves skill and tool descriptions against an evaluation;
+- a cost profiler.

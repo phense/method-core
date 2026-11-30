@@ -7,8 +7,8 @@ description: "Use when several agents, bots, assistants, subagents, routers or p
 
 ## Contents
 
-- Rule and boundaries
 - Single design question
+- Rule and boundaries
 - 1. Inventory
 - 2. Map the knowledge domains
 - 3. Decide every unit
@@ -19,6 +19,15 @@ description: "Use when several agents, bots, assistants, subagents, routers or p
 - Completion
 - Common mistakes
 
+## Single design question
+
+When the request concerns one subagent or one proposed multi-agent design,
+not an existing system of several units, skip the owner questions and steps 1
+to 3. Name the justification from the policy that holds, the evidence that
+exists or must still be measured, and the simplest pattern that would satisfy
+it. If an existing subagent has no justification, fold it with steps 4 and 6
+alone; otherwise answer and stop.
+
 ## Rule and boundaries
 
 Apply [proportionality](../../shared/policies/proportionality.md) and the
@@ -27,9 +36,9 @@ policy's list of justifications (three conditions and two standing uses) is
 the only basis for keeping a separate agent. A folder boundary, a team
 boundary or habit is not on that list.
 
-- Treat the source system as read-only. Build the consolidated agent in a new
-  directory or branch. Every source agent keeps working until its replacement
-  passes the evaluation.
+- Treat the source system as read-only. Build the consolidated agent in a
+  separate directory or worktree outside the scanned tree. Every source agent
+  keeps working until its replacement passes the evaluation.
 - Never open, copy or move credential files. The inventory lists them by name
   only. Tool configuration files can hold secret values inline; the scanner
   reads only their server names. Recreate server entries in the target from
@@ -54,14 +63,6 @@ Before step 1, ask the owner once, together:
 Collect questions that arise later in the plan's owner questions and ask them
 in one follow-up round per step, not one at a time.
 
-## Single design question
-
-When the request is about one subagent or one proposed multi-agent design,
-not an existing system of several units, stop here: name the justification
-from the policy that holds, the evidence that exists or must still be
-measured, and the simplest pattern that would satisfy it. Answer and do not
-run steps 1 to 7.
-
 ## 1. Inventory
 
 Resolve [`agent-inventory`](../../scripts/agent-inventory) relative to this
@@ -70,6 +71,7 @@ that path. Write the reports outside the scanned tree, into the target's
 `inventory/` folder:
 
 ```sh
+mkdir -p target/inventory
 python3 "$AGENT_INVENTORY" /path/to/system --domains rules.json --traces events.jsonl \
   --markdown target/inventory/inventory.md --json target/inventory/inventory.json
 ```
@@ -85,7 +87,9 @@ python3 "$AGENT_INVENTORY" /path/to/system --domains rules.json --traces events.
 
 Read the Markdown report completely. Start with its coverage section:
 unreadable paths, skipped links, possible units, units inside knowledge or
-examples folders. Then confirm the unit list with the owner. A missed unit,
+examples folders, hidden folders and files outside every unit. Then confirm
+the unit list with the owner. Treat every unit warning, such as an
+`AGENTS.md` and a `CLAUDE.md` that differ, as a conflict for the owner. A missed unit,
 or a helper folder taken for an agent, changes every later decision. The
 scanner cannot see contradictions in meaning, rules that differ only in
 wording, or agents that exist only in a hosted service; ask about those.
@@ -97,17 +101,18 @@ wins:
 
 | Scope | Test | Destination |
 |---|---|---|
+| Notes | Personal notes, scratch files, outdated copies | not carried over; listed in the plan for the owner |
 | Shared | A fact any domain may be asked about, or used by units of more than one domain | the shared domain's folder, for example `knowledge/<general-domain>/` |
 | Domain | Used by several units of one domain | `knowledge/<domain>/` |
 | Local | An input to one procedure only | `references/` inside that skill |
 | Working state | Drafts, budgets, campaign or client files that change with ongoing work | `projects/<project>/` |
-| Notes | Personal notes, scratch files, outdated copies | not carried over; listed in the plan for the owner |
 
 When the owner already has a general company domain, it is the shared domain.
 The report's "content files mentioned by several units" shows which scope a
 file needs. Identical files become one copy. Near-identical files keep one
 copy after a check. Files with the same name but different content are a
-conflict for the domain owner. Until the owner decides, the target holds no
+conflict for the domain owner; the scanner leaves generic names such as
+`README.md` out of that list, so judge those by content. Until the owner decides, the target holds no
 version of a conflicted file, and only the folds that depend on it wait.
 Record every move in the plan, so each target file traces back to its source.
 
@@ -116,16 +121,21 @@ Record every move in the plan, so each target file traces back to its source.
 Fill the decision table of the
 [consolidation plan](../../templates/consolidation/plan.md). Each unit, and
 each subagent definition inside a unit, gets one row. The decision is the end
-state; the status column records where the unit is now.
+state; the status column records where the unit is now, and a "merge with"
+column names the units it merges with first.
 
 | Decision | When |
 |---|---|
 | Becomes the main agent | A router, intent classifier or front desk; its routing turns into skill and tool descriptions |
 | Fold into skills | The unit's value is a procedure: steps, rules, judgment calls |
 | Fold into tools | The unit mostly calls an API, reads live data or returns a fixed format |
-| Merge first | Units that build on each other's output, use the same data or run together; as a starting threshold, B follows A in at least half of A's sessions and in at least three sessions |
 | Keep separate | A policy justification holds, with the evidence named in the row |
-| Retire | No golden task needs it, and the traces show no use in the period the owner names |
+| Retire | No golden task needs it, and timestamped traces or the owner's statement show no use in the period the owner names |
+
+Merge units first when they build on each other's output, use the same data
+or run together. This method's starting threshold for a tight pair: B follows
+A in at least half of A's sessions, and in at least three sessions. The
+merged pair then counts as one unit with one end-state decision.
 
 A subagent defined inside a unit folds together with its parent unless it
 has its own justification. Lift instruction lines that the report shows in
@@ -148,8 +158,9 @@ before any fold:
   user, receives answers in a shared response schema and checks them against
   real data.
 
-C1 needs no rewrite of the units and becomes the baseline for every fold.
-Skip it only when the source has no router or orchestrator, and record why.
+C1 needs no rewrite of the units and becomes the baseline for every fold. It
+works for systems without a router too: the main agent then calls each
+former agent as a tool where users used to pick the agent themselves.
 Paid runs need the owner's approval of the run count first.
 
 ## 5. Build the target agent
@@ -174,7 +185,8 @@ session.
 
 ## 6. Fold one change at a time
 
-Merge the tight pairs from step 3 first, each merge being one change. Then
+Merge the tight pairs from step 3 first; each merge is one change and yields
+one unit, still called as a tool, that later folds as one change. Then
 fold the remaining units by how often they run, most frequent first. For each
 change:
 
@@ -185,17 +197,19 @@ change:
 3. Run the evaluation at least three times per task.
 4. Compare per task with the last accepted configuration in the plan and name
    each task that flipped, in either direction, and why. One reported
-   regression: the main agent answered from one tool where the old specialist
-   had asked another for a fact.
+   regression: after a fold, the support agent answered from the order
+   lookup tool alone, where the old support agent had asked the shipping
+   specialist for the delivery date.
 5. Improve skill and tool descriptions against the failing tasks and run
-   again. If the folded version still does worse, find the policy
-   justification the measurement supports, record it and keep the unit as a
-   tool. If none fits, ask the owner.
+   again, still against the same accepted configuration. If the folded
+   version still does worse, find the policy justification the measurement
+   supports, record it and keep the unit as a tool. If none fits, ask the
+   owner.
 
 One change per comparison: a fold, a description change or a prompt change.
-Small units that share no chain with others may be folded together when the
-owner agrees to save runs; if that batch fails, split it and fold its units
-one at a time.
+This method allows one exception: small units that share no chain with
+others may be folded together when the owner agrees to save runs. If that
+batch fails, split it and fold its units one at a time.
 
 ## 7. Retire and hand over
 
@@ -203,14 +217,15 @@ After a fold is accepted, archive the source folder with its plan row, and
 delete it only when the owner agrees. Name the central owner, who keeps the
 system prompt and the end-to-end evaluation and reviews every new skill, tool
 and evaluation case before release. Name one owner per domain for its skills,
-tools and cases. Remove a skill that no golden task outside its own cases
-loads and that host logs, where available, show unused in the period the
-owner names.
+tools and cases. Remove a skill only on usage evidence: host logs that show
+it unused in the period the owner names. Without logs, list the candidates
+for the domain owner to decide.
 
 ## Completion
 
 The consolidation is complete when every unit has a decision with evidence;
-every kept subagent names its justification and measured advantage; the
+every kept subagent names its justification with evidence (a measured
+advantage for the three conditions, the documented need for a standing use); the
 folded agent matches or beats the baseline over repeated runs with no
 hard-rule task regressed; every source file has a traced destination; and
 owners are named. Report what is still open instead of calling a partial
